@@ -16,22 +16,49 @@ Mic ─► WebRTC ─► VAD ─► STT ─► LLM ◄──► search_knowledge
 Loa ◄── WebRTC ◄──────── TTS ◄──┘
 ```
 
-TODO: domain đã chọn, người dùng mục tiêu, phạm vi câu hỏi agent được trả lời.
+Transport là SmallWebRTC (P2P, trình duyệt tại `localhost:7860/client`). Silero VAD cùng model Smart Turn v3
+của Pipecat quyết định khi nào người dùng nói xong. STT `gpt-4o-transcribe` nhận dạng theo từng đoạn (không
+streaming). LLM `gpt-4.1-mini` gọi tool `search_knowledge` để tìm trong `knowledge/faq.md` rồi viết câu trả lời
+ngắn; TTS `gpt-realtime-2.1-mini` đọc thành giọng. Mỗi lượt người dùng và bot được ghi vào
+`logs/transcript-<session>.jsonl` (có cờ `interrupted`, `greeting`); log terminal có TTFB từng service.
+
+Domain: **hỏi đáp quy định bảo hiểm y tế (BHYT) nhà nước khi đi khám chữa bệnh**, theo quy định hiện hành tháng
+12/2026. Người dùng mục tiêu: người bệnh có thẻ BHYT và người nhà, nhiều người lớn tuổi, hỏi trước khi đi khám.
+Phạm vi trả lời: mức hưởng theo đối tượng, ngưỡng chi phí thấp, giấy tờ khi đi khám, giá trị thẻ, đổi nơi đăng
+ký ban đầu, mức hưởng khi tự đi khám theo cấp cơ sở, cấp cứu, giấy chuyển tuyến, phiếu hẹn khám lại, khám khi
+tạm trú nơi khác, quyền lợi 5 năm liên tục, khám theo yêu cầu, chi phí không được trả, thanh toán trực tiếp.
+Ngoài phạm vi: giá dịch vụ của từng bệnh viện, mức đóng BHYT, tính tiền cho một ca cụ thể, bảo hiểm thương mại.
 
 ## 2. Thành phần và cấu hình chốt
 
 | Thành phần | Provider / model | Tham số chính | Lý do chọn |
 | --- | --- | --- | --- |
-| STT | TODO | TODO | TODO |
-| LLM | TODO | TODO | TODO |
-| TTS | TODO | TODO | TODO |
-| VAD / turn-taking | TODO | TODO | TODO |
-| Knowledge base | TODO (số mục, nguồn) | `KB_TOP_K`, `KB_MIN_SCORE` | TODO |
+| STT | OpenAI `gpt-4o-transcribe` | `AGENT_LANGUAGE=vi` | CP4: `gpt-4o-mini-transcribe` nhanh hơn 0.44 s nhưng nghe sai cụm hành chính nhiều hơn (3/5 so với 4/5 câu đúng ở lần đầu); mọi lỗi làm sai câu trả lời đều đến từ STT nên ưu tiên độ chính xác |
+| LLM | OpenAI `gpt-4.1-mini` | `LLM_TEMPERATURE=0.3`, `LLM_MAX_TOKENS=300` | Gọi tool ổn định, tiếng Việt tốt; `gpt-4.1-nano` đã bị OpenAI ngừng (lỗi 404). `max_tokens=150` không đổi latency hay chất lượng vì câu trả lời chỉ khoảng 60–80 token, nên giữ 300 |
+| TTS | OpenAI `gpt-realtime-2.1-mini` | `TTS_VOICE=marin`, `TTS_SPEED=1.0`, `TTS_INSTRUCTIONS` đọc tiếng Việt giọng ấm | Mặc định của starter; TTFB trung bình 0.4–0.5 s, không phải khâu chậm; số tiền trong KB viết sẵn dạng đọc được ("379 nghìn 500 đồng") |
+| VAD / turn-taking | Silero VAD + Smart Turn v3 | `VAD_STOP_SECS=0.6`, `VAD_CONFIDENCE=0.7`, `ALLOW_INTERRUPTIONS=true` | CP4: phiên VAD 0.6 không bị tách lượt ở câu ngập ngừng, ba phiên VAD 0.2 bị 3 lần; người dùng mục tiêu lớn tuổi hay ngập ngừng |
+| Knowledge base | 21 mục, tóm tắt từ Luật BHYT hợp nhất 2026, NĐ 188/2025, NĐ 161/2026, CV 2275/BHXH-CSYT, TT 01/2025/TT-BYT, NQ 261/2025/QH15 | `KB_TOP_K=3`, `KB_MIN_SCORE=0.2` | Retrieval offline 93% (14/15). Top 3 cứu được câu STT nghe sai (câu 11 CP5). Ngưỡng 0.3–0.35 làm 2 câu trong phạm vi bị từ chối |
 
 ## 3. Grounding và an toàn
 
-TODO: system prompt bắt buộc điều gì; khi nào gọi tool; xử lý `found=false`; cách tránh
-LLM trả lời ngoài tài liệu; thông tin nào không ghi vào log.
+System prompt (`src/voice_agent/prompts.py`) bắt buộc: trả lời bằng tiếng Việt, không markdown, tối đa 3 câu
+ngắn; với mọi câu hỏi kiến thức phải gọi `search_knowledge` trước và chỉ dùng thông tin tool trả về; chào hỏi,
+cảm ơn thì không cần tool; câu mơ hồ thì hỏi lại một câu ngắn. Persona (`AGENT_PERSONA`) thêm: nói dễ hiểu với
+người lớn tuổi, đọc số tiền rõ và nhắc rằng mức hưởng thực tế do cơ sở khám xác định theo thẻ. Kiến thức chỉ nằm
+trong `knowledge/faq.md`, không đưa vào persona.
+
+Tool `search_knowledge` (`src/voice_agent/tools.py`) trả `found=false` và danh sách rỗng khi không mục nào đạt
+`KB_MIN_SCORE`, nên LLM không có dữ liệu để bịa; prompt yêu cầu khi đó nói "Xin lỗi, mình chưa có thông tin này
+trong tài liệu" rồi gợi ý chủ đề khác. Kết quả CP5: 3/3 câu ngoài phạm vi bị từ chối, kể cả câu retrieval khớp
+nhầm (found=true, điểm 0.33) vì LLM nhận ra nội dung không liên quan.
+
+Giới hạn còn lại (xem `docs/EVALUATION.md` mục 4): LLM có lúc diễn giải sai hoặc rút gọn mất điều kiện (1 câu sai,
+1 câu đúng một phần trên 12 câu), và có lượt không gọi tool. Đây là thông tin chung về quy định, không thay cho
+xác nhận của cơ sở khám.
+
+Log: transcript chỉ ghi văn bản câu hỏi và câu trả lời, không ghi âm thanh; file `.wav`, `.mp3` và thư mục
+`logs/` nằm trong `.gitignore`. Câu hỏi thử nghiệm không chứa số thẻ BHYT, số căn cước hay họ tên người thật;
+`EVALUATION.md` chỉ đưa trích đoạn. API key chỉ ở `.env`; `voice-agent check` in key ở dạng che (`sk-p…xxxx`).
 
 ## 4. Thí nghiệm tuning
 
@@ -83,12 +110,21 @@ streaming (Deepgram) hoặc bỏ một lượt gọi LLM, nằm ngoài phạm vi
 
 | Tình huống | Hành vi mong muốn | Đã kiểm tra? |
 | --- | --- | --- |
-| Câu hỏi ngoài tài liệu | Từ chối lịch sự, gợi ý chủ đề khác | TODO |
-| STT nghe sai / câu mơ hồ | Hỏi lại một câu ngắn | TODO |
-| Người dùng ngắt lời | TODO | TODO |
-| Provider lỗi 401/429/timeout | TODO | TODO |
-| Người dùng im lặng lâu | TODO | TODO |
+| Câu hỏi ngoài tài liệu | Từ chối lịch sự, gợi ý chủ đề khác | Có — CP5 câu 4, 14, 15 đều từ chối; CP1 câu giá vàng |
+| STT nghe sai / câu mơ hồ | Hỏi lại một câu ngắn | Có — CP1 STT nghe "STT" thành "STP", bot hỏi "STP hay STT?"; CP4 bot xin nói rõ "sấy chuyên tuynh". Chưa đạt hẳn: đôi khi bot từ chối thay vì hỏi lại |
+| Người dùng ngắt lời | Bot dừng phát ngay, hủy phần TTS đang sinh và trả lời câu mới | Có — CP5 câu 2→3 (transcript `interrupted: true`, log `Bot stopped speaking` cùng lúc người dùng bắt đầu nói); CP1 có 10 lần ngắt lời |
+| Provider lỗi 401/429/timeout | Báo người dùng một câu ngắn "hệ thống đang lỗi, vui lòng thử lại" và ghi log | Có, **chưa đạt** — CP4 với `gpt-4.1-nano` lỗi 404: Pipecat báo LLM "can no longer do its job", bot im lặng hoàn toàn, người dùng không được báo. Cần xử lý sự kiện lỗi của pipeline để phát câu thông báo cố định |
+| Người dùng im lặng lâu | Sau N giây hỏi "Bạn còn câu hỏi nào không?", lần hai thì chào và kết thúc | Chưa — starter không có xử lý; bot chờ vô thời hạn. Chưa làm bài nâng cao D |
 
 ## 6. Reproducibility
 
-TODO: phiên bản Python, `pipecat-ai`, model, lệnh chạy, phần cứng/mạng khi đo latency.
+- Python 3.11.18 (venv tạo từ conda env `py311`), `pipecat-ai` 1.18.0, `openai` 3.68.0, `onnxruntime` 1.32.0.
+- Model: STT `gpt-4o-transcribe`, LLM `gpt-4.1-mini`, TTS `gpt-realtime-2.1-mini` (giọng `marin`), Silero VAD +
+  Smart Turn v3.2 chạy CPU.
+- Chạy: `pip install -e ".[dev]"`, `cp .env.example .env` rồi điền key và các giá trị ở mục 2, sau đó
+  `voice-agent run 2>&1 | tee logs/<ten>.log`; các cấu hình CP4 đặt biến ngay trên dòng lệnh, ví dụ
+  `VAD_STOP_SECS=0.6 voice-agent run`.
+- Môi trường đo: laptop Windows chạy WSL2, trình duyệt trên Windows, tai nghe có micro, mạng internet gia
+  đình gọi API OpenAI; đo ngày 12/12/2026.
+- Latency tính từ log Pipecat bằng một script đọc mốc `EndOfTurnState.COMPLETE` và `Bot started speaking` (cách
+  tính ở mục 4). Số liệu phụ thuộc mạng và tải API tại thời điểm đo; lượt đầu mỗi phiên thường chậm nhất.
